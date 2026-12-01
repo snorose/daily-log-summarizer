@@ -23,6 +23,10 @@ daily-log-summarizer는 AWS 인프라와 Upstage Solar LLM을 결합하여 실�
 
 <br>
 
+## Configuration Management
+
+운영 Lambda의 환경 변수는 `snorose-infra` 저장소의 Terraform 설정(`terraform/envs/prod/service-lambdas.tf`)에서 관리합니다. 환경 변수 변경은 해당 Terraform 설정에서 진행하며, 이 저장소의 GitHub Actions는 컨테이너 이미지만 배포하고 기존 Lambda 환경 변수는 유지합니다.
+
 ## Tech Stack
 
 - Language: Python 3.12
