@@ -1,36 +1,64 @@
 ## Daily Log Summarizer
 
-daily-log-summarizer는 AWS 인프라와 Upstage Solar LLM을 결합하여 실시간으로 서버 로그를 분석하고, 핵심 장애 상황을 요약하여 전달하는 지능형 SRE 어시스턴트입니다.
+daily-log-summarizer는 PROD 서버의 오류 로그를 Grafana Loki에서 모아 Amazon Bedrock의 Ergo 모델로 요약하고, SNS를 거쳐 Discord로 보내는 Lambda입니다.
 
 <br>
 
 ## Architecture
 
 ![architecture](/images/architecture.png)<br>
-1. EC2 인스턴스의 Spring Boot 앱 로그를 Promtail이 수집하여 Grafana Loki로 전송합니다
-2. Amazon EventBridge가 정해진 스케줄(KST 기준)에 맞춰 분석 Lambda를 트리거합니다.
-3. AWS Lambda가 Loki에서 비정상 로그를 쿼리하고, Upstage Solar API를 호출하여 로그의 문맥을 분석 및 요약합니다.
-4. 요약된 리포트는 Amazon SNS를 통해 전달되며, 최종적으로 Discord 채널로 알림이 전송됩니다.
+1. 앱 서버의 Grafana Alloy가 Spring Boot 앱 로그와 CodeDeploy 에이전트 로그를 모니터링 서버의 Loki로 보냅니다. 그림의 Promtail은 Alloy로 바뀌었습니다.
+2. EventBridge Scheduler가 KST 07시, 15시, 23시에 이 Lambda를 실행합니다.
+3. Lambda가 직전 실행 시각부터 지금까지의 오류 로그를 Loki에서 조회하고, 숫자만 다른 줄을 묶어 Bedrock Converse API로 요약을 요청합니다.
+4. 요약은 SNS `snorose-log-alerts-topic`으로 발행되고, 알림 Lambda가 Discord로 보냅니다.
 
 <br>
 
-## Key Features
+## 동작
 
-- Intelligent Summarization: solar-mini 모델을 사용하여 복잡한 스택 트레이스에서 장애의 근본 원인을 자연어로 요약합니다.
-- Structured Output: JSON 모드를 활용하여 사건 발생 시간, 영향도, Confidence 등을 구조화된 데이터로 관리합니다.
-- Privacy First: LLM 전송 전 민감 정보를 자동으로 [REDACTED] 처리하여 보안 가이드라인을 준수합니다.
-- Fully Automated: Docker 기반의 ECR 배포와 GitHub Actions CI/CD를 통해 인프라 관리를 자동화했습니다.
+- 조회 구간: 실행 시각에서 30분을 뺀 시각 직전의 예약 시각부터 지금까지입니다. 07시 실행은 전날 23시부터, 15시 실행은 07시부터, 23시 실행은 15시부터 봅니다.
+- Loki 조회: PROD Loki의 `max_query_length`가 1h라서 1시간보다 짧은 구간으로 나눠 조회합니다. 한 번에 5000줄을 넘으면 메시지 끝에 잘린 구간을 적습니다.
+- 마스킹: 모델에 보내기 전에 API 키와 토큰 형식의 값, IP 주소, 이메일을 `[REDACTED]`로 바꿉니다.
+- 실패 알림: Loki에 닿지 못하면 "시스템 안정" 대신 "로그 조회 실패"를 보냅니다. 요약에 실패하면 많이 나온 로그 5묶음을 붙여 "요약 실패"를 보냅니다. 두 경우 모두 함수는 오류로 끝납니다.
 
-<br>
+## 수동 실행
+
+Lambda 콘솔이나 CLI에서 다음 이벤트로 실행할 수 있습니다.
+
+| 키 | 뜻 |
+| --- | --- |
+| `lookback_minutes` | 예약 시각 대신 지금부터 이 분만큼 거슬러 조회합니다. |
+| `dry_run` | `true`이면 SNS에 발행하지 않고 로그에만 남깁니다. |
+
+```bash
+aws lambda invoke --function-name SnoroseDailyLokiLogSummarizerECR \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"lookback_minutes": 60, "dry_run": true}' response.json
+```
 
 ## Configuration Management
 
-운영 Lambda의 환경 변수는 `snorose-infra` 저장소의 Terraform 설정(`terraform/envs/prod/service-lambdas.tf`)에서 관리합니다. 환경 변수 변경은 해당 Terraform 설정에서 진행하며, 이 저장소의 GitHub Actions는 컨테이너 이미지만 배포하고 기존 Lambda 환경 변수는 유지합니다.
+운영 Lambda의 환경 변수와 IAM 권한은 `snorose-infra` 저장소의 Terraform 설정(`terraform/envs/prod/service-lambdas.tf`)에서 관리합니다. 이 저장소의 GitHub Actions는 `main`에 push될 때 컨테이너 이미지만 PROD에 배포하고 Lambda 환경 변수는 건드리지 않습니다.
+
+| 환경 변수 | 뜻 | 코드 기본값 |
+| --- | --- | --- |
+| `LOKI_URL` | Loki 주소 | 없음 |
+| `SNS_TOPIC_ARN` | 요약을 발행할 SNS 주제 | 없음 |
+| `BEDROCK_MODEL_ID` | Bedrock 모델 또는 추론 프로필 ID | `global.amazon.ergo-1.0` |
+| `BEDROCK_REASONING_EFFORT` | Ergo 추론 강도. 이 필드를 받지 않는 모델이면 빈 값 | `low` |
+| `SCHEDULE_HOURS_KST` | Scheduler 실행 시각(KST), 쉼표로 구분 | `7,15,23` |
+
+## 테스트
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m unittest discover -s tests
+```
 
 ## Tech Stack
 
 - Language: Python 3.12
-- AI Engine: Upstage Solar LLM (solar-mini)
-- Cloud: AWS (Lambda, EventBridge, SNS, SSM, ECR)
-- Monitoring: Grafana Loki, Promtail
+- AI: Amazon Bedrock Converse API, Amazon Ergo(`global.amazon.ergo-1.0`)
+- Cloud: AWS (Lambda, EventBridge Scheduler, SNS, ECR)
+- Monitoring: Grafana Loki, Grafana Alloy
 - CI/CD: GitHub Actions, Docker
