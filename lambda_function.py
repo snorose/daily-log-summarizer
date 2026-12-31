@@ -57,10 +57,26 @@ SYSTEM_INSTRUCTION = """
 확인할 것과 Loki에서 볼 LogQL 질의를 씁니다.
 """.strip()
 
+# 서버 LogFilter의 SENSITIVE_KEYWORDS와 같은 필드 이름에 토큰, 비밀번호, API 키 형식의 이름을 더했다.
+SENSITIVE_KEYS = (
+    r"\w*(?:password|token|secret|api[_-]?key)\w*"
+    r"|student_?number|login_?id|user|(?:user|nick|buyer|real)?_?name|phone(?:_?number)?|contact|email"
+    r"|birth(?:day|date)|address|account_?(?:number|holder|identifier)|encrypted_?user_?id|pairing_?code"
+)
+
+# 순서대로 적용한다. 앞 패턴이 값 전체를 가린 뒤에 숫자 패턴이 남은 부분을 가린다.
 SECRET_PATTERNS = [
-    re.compile(r"(?i)(api[_-]?key|token|secret)\s*[:=]\s*([A-Za-z0-9\-\._]{8,})"),
-    re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}"),  # IP 주소
-    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),  # 이메일
+    # Cookie, Set-Cookie, Authorization 헤더는 값 전체
+    (re.compile(r"(?i)\b((?:set-)?cookie\s*[:=]\s*|authorization\s*[:=]\s*)[^\n]*"), r"\1[REDACTED]"),
+    # JSON 필드와 key=value 형식의 민감한 값. 다른 필드는 그대로 둔다.
+    (re.compile(rf"""(?i)(?<![A-Za-z0-9_])("?(?:{SENSITIVE_KEYS})"?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}}\]]+)"""), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/]+=*"), r"\1[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-.]{10,}"), "[REDACTED]"),  # JWT
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "[REDACTED]"),  # 이메일
+    (re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}"), "[REDACTED]"),  # IP 주소
+    (re.compile(r"(?<!\d)01[016789][-. ]?\d{3,4}[-. ]?\d{4}(?!\d)"), "[REDACTED]"),  # 휴대전화 번호
+    # 학번(7~10자리), 계좌번호처럼 긴 숫자. 상태 코드, 포트, 시각 같은 6자리 이하 숫자는 남긴다.
+    (re.compile(r"(?<!\d)\d{7,}(?!\d)"), "[REDACTED]"),
 ]
 
 _clients = {}
@@ -74,8 +90,9 @@ def aws_client(name):
 
 
 def mask_secrets(text):
-    for pattern in SECRET_PATTERNS:
-        text = pattern.sub("[REDACTED]", text)
+    """모델과 Discord로 보내는 로그 줄에서 비밀 값과 개인정보를 가린다. 실명은 패턴으로 다 가릴 수 없다."""
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text
 
 
@@ -237,7 +254,7 @@ def failure_message(error, groups, notes):
 
 
 def publish(subject, message, event):
-    if event.get("dry_run"):
+    if event.get("dry_run") or event.get("preview"):
         print(f"[dry_run] {subject}\n{message}")
         return
     aws_client("sns").publish(TopicArn=SNS_TOPIC_ARN, Subject=subject, Message=message)
@@ -265,6 +282,10 @@ def lambda_handler(event, context):
 
     groups = group_logs(entries)
     prompt = build_user_prompt(start, now, len(entries), render_groups(groups))
+    if event.get("preview"):
+        # 마스킹이 빠뜨린 값이 없는지 사람이 보도록 모델에 보낼 글만 남기고 끝낸다.
+        print(f"[preview] 모델에 보낼 프롬프트 ({len(entries)}줄, {len(groups)}묶음)\n{prompt}")
+        return {"statusCode": 200, "body": json.dumps("Preview only.")}
     print(f"Sending {len(entries)} error log lines in {len(groups)} groups to Bedrock ({BEDROCK_MODEL_ID}).")
 
     try:

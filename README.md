@@ -18,7 +18,7 @@ daily-log-summarizer는 PROD 서버의 오류 로그를 Grafana Loki에서 모�
 
 - 조회 구간: 실행 시각에서 30분을 뺀 시각 직전의 예약 시각부터 지금까지입니다. 07시 실행은 전날 23시부터, 15시 실행은 07시부터, 23시 실행은 15시부터 봅니다.
 - Loki 조회: PROD Loki의 `max_query_length`가 1h라서 1시간보다 짧은 구간으로 나눠 조회합니다. 한 번에 5000줄을 넘으면 메시지 끝에 잘린 구간을 적습니다.
-- 마스킹: 모델에 보내기 전에 API 키와 토큰 형식의 값, IP 주소, 이메일을 `[REDACTED]`로 바꿉니다.
+- 마스킹: 모델과 Discord에 보내는 로그 줄에서 다음 값을 `[REDACTED]`로 바꿉니다. 서버 `LogFilter`가 가리는 필드 이름(학번, 이름, 닉네임, 전화번호, 이메일, 로그인 ID, 생일, 주소, 계좌 등)과 토큰, 비밀번호, API 키 이름의 값, Cookie와 Authorization 헤더 값, Bearer 토큰과 JWT, 이메일, IP 주소, 휴대전화 번호, 7자리 이상 숫자(학번, 계좌번호)입니다. 상태 코드나 포트처럼 6자리 이하 숫자는 남깁니다. 문장 속 실명은 패턴으로 다 가릴 수 없으므로 처음 켜거나 조회 범위를 바꿀 때 `preview`로 보낼 내용을 확인합니다.
 - 실패 알림: Loki에 닿지 못하면 "시스템 안정" 대신 "로그 조회 실패"를 보냅니다. 요약에 실패하면 많이 나온 로그 5묶음을 붙여 "요약 실패"를 보냅니다. 두 경우 모두 함수는 오류로 끝납니다.
 
 ## 수동 실행
@@ -28,13 +28,16 @@ Lambda 콘솔이나 CLI에서 다음 이벤트로 실행할 수 있습니다.
 | 키 | 뜻 |
 | --- | --- |
 | `lookback_minutes` | 예약 시각 대신 지금부터 이 분만큼 거슬러 조회합니다. |
-| `dry_run` | `true`이면 SNS에 발행하지 않고 로그에만 남깁니다. |
+| `dry_run` | `true`이면 모델은 부르되 SNS에 발행하지 않고 결과를 로그에만 남깁니다. |
+| `preview` | `true`이면 모델도 SNS도 부르지 않고, 마스킹을 거쳐 모델에 보낼 프롬프트만 로그에 남깁니다. |
 
 ```bash
 aws lambda invoke --function-name SnoroseDailyLokiLogSummarizerECR \
   --cli-binary-format raw-in-base64-out \
-  --payload '{"lookback_minutes": 60, "dry_run": true}' response.json
+  --payload '{"lookback_minutes": 60, "preview": true}' response.json
 ```
+
+`preview` 결과에서 가려지지 않은 개인정보가 없는지 본 뒤에 `dry_run`, 그다음 실제 실행으로 넘어갑니다.
 
 ## Configuration Management
 

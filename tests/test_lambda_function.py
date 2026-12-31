@@ -130,6 +130,49 @@ class GroupLogsTest(unittest.TestCase):
         self.assertNotIn("a@b.com", rendered)
 
 
+class MaskSecretsTest(unittest.TestCase):
+    def assertMasked(self, line, *secrets):
+        masked = lf.mask_secrets(line)
+        for secret in secrets:
+            self.assertNotIn(secret, masked)
+        self.assertIn("[REDACTED]", masked)
+        return masked
+
+    def test_bearer_token_and_jwt(self):
+        self.assertMasked("Authorization: Bearer abc.def-ghi_jkl", "abc.def-ghi_jkl")
+        self.assertMasked(
+            "ERROR Expired JWT token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl",
+            "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjMifQ", "c2lnbmF0dXJl",
+        )
+
+    def test_cookie_and_authorization_headers(self):
+        self.assertMasked("Cookie: JSESSIONID=ABCDEF123; refresh=xyz789", "ABCDEF123", "xyz789")
+        self.assertMasked("Set-Cookie: session=s3cr3tvalue; Path=/", "s3cr3tvalue")
+        self.assertMasked("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz")
+
+    def test_sensitive_json_fields_keep_other_fields(self):
+        masked = self.assertMasked(
+            'Request Body: {"studentNumber":"2412345","name":"김숙명","loginId":"snow01","postId":12}',
+            "2412345", "김숙명", "snow01",
+        )
+        self.assertIn('"postId":12', masked)
+
+    def test_sensitive_key_value_pairs(self):
+        self.assertMasked(
+            "failed for studentNumber=2412345, nickname=눈송이, phone=01012345678, accessToken=abcdefgh, user=홍길동",
+            "2412345", "눈송이", "01012345678", "abcdefgh", "홍길동",
+        )
+
+    def test_phone_numbers_and_long_digit_runs(self):
+        self.assertMasked("SMS failed to 010-1234-5678", "010-1234-5678", "1234-5678")
+        self.assertMasked("Duplicate entry '2412345' for key 'users.student_number'", "2412345")
+        self.assertMasked("transfer to 1002345678901 failed", "1002345678901")
+
+    def test_keeps_short_numbers_and_plain_words(self):
+        line = "ERROR Response Status: 500 on port 3100 for userId 30171 at 2026-12-30 13:00:00.123 name lookup failed"
+        self.assertEqual(lf.mask_secrets(line), line)
+
+
 class CallBedrockTest(unittest.TestCase):
     def setUp(self):
         self.client = mock.Mock()
@@ -229,6 +272,25 @@ class HandlerTest(unittest.TestCase):
     def test_dry_run_does_not_publish(self):
         with mock.patch.object(lf, "query_loki", return_value=([], [], [])):
             lf.lambda_handler({"dry_run": True}, None)
+
+        self.sns.publish.assert_not_called()
+
+    def test_preview_prints_masked_prompt_without_calling_model_or_publishing(self):
+        entries = [(lf.to_ns(kst(2026, 12, 30, 7, 1)), "springboot-app-logs", "ERROR login failed for studentNumber=2412345")]
+
+        with mock.patch.object(lf, "query_loki", return_value=(entries, [], [])):
+            with mock.patch("builtins.print") as printed:
+                lf.lambda_handler({"preview": True}, None)
+
+        output = "\n".join(str(call.args[0]) for call in printed.call_args_list if call.args)
+        self.assertIn("ERROR login failed for studentNumber=[REDACTED]", output)
+        self.assertNotIn("2412345", output)
+        self.bedrock.converse.assert_not_called()
+        self.sns.publish.assert_not_called()
+
+    def test_preview_without_logs_does_not_publish(self):
+        with mock.patch.object(lf, "query_loki", return_value=([], [], [])):
+            lf.lambda_handler({"preview": True}, None)
 
         self.sns.publish.assert_not_called()
 
